@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   assets,
   companies,
@@ -32,6 +33,7 @@ import {
   parseProjectExecutionWorkspacePolicy,
 } from "./execution-workspace-policy.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { logActivity } from "./activity-log.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { resolveIssueGoalId, resolveNextIssueGoalId } from "./issue-goal-fallback.js";
 import { getDefaultCompanyGoal } from "./goals.js";
@@ -126,6 +128,11 @@ type IssueUserContextInput = {
 };
 type ProjectGoalReader = Pick<Db, "select">;
 type DbReader = Pick<Db, "select">;
+// CLI-165: shared alias used by helpers that accept either the root db or a transaction from
+// db.transaction(). Using `Db | Tx` preserves Drizzle's query-builder types at both call sites
+// (inline root query and inside a transaction), which is especially important for the drain
+// chokepoint where losing type safety could mask a wrong-table reference.
+type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId"> & {
   labelIds?: string[];
   blockedByIssueIds?: string[];
@@ -595,7 +602,7 @@ function latestIssueActivityAt(...values: Array<Date | string | null | undefined
   return normalized[0] ?? null;
 }
 
-async function labelMapForIssues(dbOrTx: any, issueIds: string[]): Promise<Map<string, IssueLabelRow[]>> {
+async function labelMapForIssues(dbOrTx: DbOrTx, issueIds: string[]): Promise<Map<string, IssueLabelRow[]>> {
   const map = new Map<string, IssueLabelRow[]>();
   if (issueIds.length === 0) return map;
   for (const issueIdChunk of chunkList(issueIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
@@ -618,7 +625,7 @@ async function labelMapForIssues(dbOrTx: any, issueIds: string[]): Promise<Map<s
   return map;
 }
 
-async function withIssueLabels(dbOrTx: any, rows: IssueRow[]): Promise<IssueWithLabels[]> {
+async function withIssueLabels(dbOrTx: DbOrTx, rows: IssueRow[]): Promise<IssueWithLabels[]> {
   if (rows.length === 0) return [];
   const labelsByIssueId = await labelMapForIssues(dbOrTx, rows.map((row) => row.id));
   return rows.map((row) => {
@@ -634,7 +641,7 @@ async function withIssueLabels(dbOrTx: any, rows: IssueRow[]): Promise<IssueWith
 const ACTIVE_RUN_STATUSES = ["queued", "running"];
 
 async function activeRunMapForIssues(
-  dbOrTx: any,
+  dbOrTx: DbOrTx,
   issueRows: IssueWithLabels[],
 ): Promise<Map<string, IssueActiveRunRow>> {
   const map = new Map<string, IssueActiveRunRow>();
@@ -726,7 +733,7 @@ function withActiveRuns(
 }
 
 async function userCommentStatsForIssues(
-  dbOrTx: any,
+  dbOrTx: DbOrTx,
   companyId: string,
   userId: string,
   issueIds: string[],
@@ -762,7 +769,7 @@ async function userCommentStatsForIssues(
 }
 
 async function userReadStatsForIssues(
-  dbOrTx: any,
+  dbOrTx: DbOrTx,
   companyId: string,
   userId: string,
   issueIds: string[],
@@ -788,7 +795,7 @@ async function userReadStatsForIssues(
 }
 
 async function lastActivityStatsForIssues(
-  dbOrTx: any,
+  dbOrTx: DbOrTx,
   companyId: string,
   issueIds: string[],
 ): Promise<IssueLastActivityStat[]> {
@@ -967,7 +974,7 @@ export function issueService(db: Db) {
     }
   }
 
-  async function assertValidLabelIds(companyId: string, labelIds: string[], dbOrTx: any = db) {
+  async function assertValidLabelIds(companyId: string, labelIds: string[], dbOrTx: DbOrTx = db) {
     if (labelIds.length === 0) return;
     const existing = await dbOrTx
       .select({ id: labels.id })
@@ -982,7 +989,7 @@ export function issueService(db: Db) {
     issueId: string,
     companyId: string,
     labelIds: string[],
-    dbOrTx: any = db,
+    dbOrTx: DbOrTx = db,
   ) {
     const deduped = [...new Set(labelIds)];
     await assertValidLabelIds(companyId, deduped, dbOrTx);
@@ -1126,7 +1133,7 @@ export function issueService(db: Db) {
     companyId: string,
     blockedByIssueIds: string[],
     actor: { agentId?: string | null; userId?: string | null } = {},
-    dbOrTx: any = db,
+    dbOrTx: DbOrTx = db,
   ) {
     const deduped = [...new Set(blockedByIssueIds)];
     if (deduped.some((candidate) => candidate === issueId)) {
@@ -1168,7 +1175,7 @@ export function issueService(db: Db) {
         companyId,
         issueId: blockerIssueId,
         relatedIssueId: issueId,
-        type: "blocks",
+        type: "blocks" as const,
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.userId ?? null,
       })),
@@ -1183,6 +1190,77 @@ export function issueService(db: Db) {
       .then((rows) => rows[0] ?? null);
     if (!run) return true;
     return TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status);
+  }
+
+  // CLI-126: shared pre-check that drains a stale execution run before write-path ownership assertion.
+  // Runs in its own SELECT FOR UPDATE transaction to be atomic. Returns drain metadata if a drain
+  // occurred (null if executionRunId was absent or the run is still active). Callers must log the
+  // `issue.execution_run_auto_drained` activity AFTER this transaction commits.
+  async function drainStaleExecutionRunIfNeeded(issueId: string): Promise<{
+    drainedRunId: string;
+    companyId: string;
+    drainedAgentNameKey: string | null;
+  } | null> {
+    let drained: { drainedRunId: string; companyId: string; drainedAgentNameKey: string | null } | null = null;
+
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM issues WHERE id = ${issueId} FOR UPDATE`);
+
+      const row = await tx
+        .select({
+          companyId: issues.companyId,
+          executionRunId: issues.executionRunId,
+          executionAgentNameKey: issues.executionAgentNameKey,
+        })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+
+      if (!row?.executionRunId) return;
+
+      const lockRun = await tx
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, row.executionRunId))
+        .then((rows) => rows[0] ?? null);
+
+      // Active execution run — do not drain. A queued run is live: it is waiting
+      // for an executor slot and will transition to "running" once an agent picks it
+      // up. Clearing it would falsely orphan a legitimate handoff window. Queued runs
+      // that truly stall (agent crashes before acquisition, scheduler bug) are caught
+      // by reapOrphanedRuns in heartbeat.ts. A time-gated write-path drain
+      // (STALE_QUEUED_LOCK_WINDOW_MS, ~15 min) would short-circuit that reconciler lag
+      // and is a viable future extension, but is out of scope for CLI-126. — CLI-104/CLI-126
+      if (lockRun && (lockRun.status === "queued" || lockRun.status === "running")) return;
+
+      const now = new Date();
+
+      await tx
+        .update(issues)
+        .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+        .where(and(eq(issues.id, issueId), eq(issues.executionRunId, row.executionRunId)));
+
+      // Cancel any deferred wakeup requests linked to this issue so they do not re-lock it.
+      await tx
+        .update(agentWakeupRequests)
+        .set({
+          status: "cancelled",
+          finishedAt: now,
+          error: "Execution run drain: linked run is no longer active",
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, row.companyId),
+            eq(agentWakeupRequests.status, "deferred_issue_execution"),
+            sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          ),
+        );
+
+      drained = { drainedRunId: row.executionRunId, companyId: row.companyId, drainedAgentNameKey: row.executionAgentNameKey };
+    });
+
+    return drained;
   }
 
   async function adoptStaleCheckoutRun(input: {
@@ -1503,7 +1581,7 @@ export function issueService(db: Db) {
       return relations.get(issueId) ?? { blockedBy: [], blocks: [] };
     },
 
-    getDependencyReadiness: async (issueId: string, dbOrTx: any = db) => {
+    getDependencyReadiness: async (issueId: string, dbOrTx: DbOrTx = db) => {
       const issue = await dbOrTx
         .select({ id: issues.id, companyId: issues.companyId })
         .from(issues)
@@ -1514,7 +1592,7 @@ export function issueService(db: Db) {
       return readiness.get(issueId) ?? createIssueDependencyReadiness(issueId);
     },
 
-    listDependencyReadiness: async (companyId: string, issueIds: string[], dbOrTx: any = db) => {
+    listDependencyReadiness: async (companyId: string, issueIds: string[], dbOrTx: DbOrTx = db) => {
       return listIssueDependencyReadinessMap(dbOrTx, companyId, issueIds);
     },
 
@@ -1895,7 +1973,7 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorUserId?: string | null;
       },
-      dbOrTx: any = db,
+      dbOrTx: DbOrTx = db,
     ) => {
       const existing = await dbOrTx
         .select()
@@ -2084,38 +2162,23 @@ export function issueService(db: Db) {
 
       const now = new Date();
 
-      // Fix C: staleness detection — if executionRunId references a run that is no
-      // longer queued or running, clear it before applying the execution lock condition
-      // so a dead lock can't produce a spurious 409.
-      // Wrapped in a transaction with SELECT FOR UPDATE to make the read + clear atomic,
-      // matching the existing pattern in enqueueWakeup().
-      await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`select id from issues where id = ${id} for update`,
-        );
-        const preCheckRow = await tx
-          .select({ executionRunId: issues.executionRunId })
-          .from(issues)
-          .where(eq(issues.id, id))
-          .then((rows) => rows[0] ?? null);
-        if (!preCheckRow?.executionRunId) return;
-        const lockRun = await tx
-          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, preCheckRow.executionRunId))
-          .then((rows) => rows[0] ?? null);
-        if (!lockRun || (lockRun.status !== "queued" && lockRun.status !== "running")) {
-          await tx
-            .update(issues)
-            .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
-            .where(
-              and(
-                eq(issues.id, id),
-                eq(issues.executionRunId, preCheckRow.executionRunId),
-              ),
-            );
-        }
-      });
+      // Use the shared stale-execution-run drain before applying the execution lock condition,
+      // so a dead lock can't produce a spurious 409. Wakeup cancellation and activity logging
+      // are included in the helper and its post-commit call below.
+      const checkoutDrained = await drainStaleExecutionRunIfNeeded(id);
+      if (checkoutDrained) {
+        await logActivity(db, {
+          companyId: checkoutDrained.companyId,
+          actorType: "agent",
+          actorId: agentId,
+          agentId,
+          runId: checkoutRunId,
+          action: "issue.execution_run_auto_drained",
+          entityType: "issue",
+          entityId: id,
+          details: { drainedRunId: checkoutDrained.drainedRunId, drainedAgentNameKey: checkoutDrained.drainedAgentNameKey },
+        });
+      }
 
       const dependencyReadiness = await listIssueDependencyReadinessMap(db, issueCompany.companyId, [id]);
       const unresolvedBlockerIssueIds = dependencyReadiness.get(id)?.unresolvedBlockerIssueIds ?? [];
@@ -2244,6 +2307,23 @@ export function issueService(db: Db) {
     },
 
     assertCheckoutOwner: async (id: string, actorAgentId: string, actorRunId: string | null) => {
+      // CLI-126: drain any stale execution run before checking ownership so comment/PATCH
+      // write paths self-recover instead of emitting a spurious 409.
+      const ownerDrained = await drainStaleExecutionRunIfNeeded(id);
+      if (ownerDrained) {
+        await logActivity(db, {
+          companyId: ownerDrained.companyId,
+          actorType: "agent",
+          actorId: actorAgentId,
+          agentId: actorAgentId,
+          runId: actorRunId,
+          action: "issue.execution_run_auto_drained",
+          entityType: "issue",
+          entityId: id,
+          details: { drainedRunId: ownerDrained.drainedRunId, drainedAgentNameKey: ownerDrained.drainedAgentNameKey },
+        });
+      }
+
       const current = await db
         .select({
           id: issues.id,
