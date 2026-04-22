@@ -409,7 +409,6 @@ case "${1:-}" in
       fi
     fi
     log "Manual restore requested"
-    COMPANY_ID=$(resolve_company_id)
     if [ -f "$HEARTBEAT_STATE_FILE" ]; then
       restore_heartbeats
       full_cleanup
