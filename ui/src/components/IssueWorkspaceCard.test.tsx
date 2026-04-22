@@ -83,6 +83,7 @@ function createProject(): Project {
     goalId: null,
     goalIds: [],
     goals: [],
+    folderId: null,
     name: "Project 1",
     description: null,
     status: "in_progress",
