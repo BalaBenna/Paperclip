@@ -42,6 +42,7 @@
 #   2 = already up to date
 #   3 = agents still busy, will retry on next cron invocation
 #   4 = drain timed out, gave up (agents restored, needs investigation)
+#   5 = rollback complete but server not healthy; agents left drained for safety
 #
 # Environment variables:
 #   PAPERCLIP_REPO_DIR       Paperclip repo directory (default: script's grandparent)
@@ -327,6 +328,24 @@ check_drained() {
 }
 
 # ---------------------------------------------------------------------------
+# Health-check helper: polls API until server responds or attempts exhausted.
+# Returns 0 if healthy, 1 if not healthy within timeout.
+# ---------------------------------------------------------------------------
+
+wait_for_server_healthy() {
+  local server_up=false
+  for i in $(seq 1 24); do
+    sleep 5
+    if api_curl "$API_URL/api/companies" > /dev/null 2>&1; then
+      server_up=true
+      break
+    fi
+    log "Waiting for server... (attempt $i/24)"
+  done
+  [ "$server_up" = true ]
+}
+
+# ---------------------------------------------------------------------------
 # Rollback: restore previous commit in the main repo
 # ---------------------------------------------------------------------------
 
@@ -352,10 +371,15 @@ rollback() {
   pnpm install --frozen-lockfile 2>>"$LOG_FILE" || pnpm install 2>>"$LOG_FILE" || true
   pnpm build 2>>"$LOG_FILE" || true
   systemctl --user restart "$SERVICE_NAME" 2>>"$LOG_FILE" || true
-  sleep 5
-  restore_heartbeats
-  full_cleanup
-  log "Rollback complete"
+  if wait_for_server_healthy; then
+    restore_heartbeats
+    full_cleanup
+    log "Rollback complete"
+  else
+    full_cleanup
+    log "ERROR: Rollback complete but server not healthy after $(( 24 * 5 ))s — agents left drained. Investigate manually."
+    exit 5
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -622,17 +646,7 @@ if [ "$phase" = "swapping" ]; then
   log "Starting Paperclip..."
   systemctl --user start "$SERVICE_NAME" 2>>"$LOG_FILE"
 
-  server_up=false
-  for i in $(seq 1 24); do
-    sleep 5
-    if api_curl "$API_URL/api/companies" > /dev/null 2>&1; then
-      server_up=true
-      break
-    fi
-    log "Waiting for server... (attempt $i/24)"
-  done
-
-  if [ "$server_up" = false ]; then
+  if ! wait_for_server_healthy; then
     log "ERROR: Server not responding — rolling back"
     rollback
     exit 1
