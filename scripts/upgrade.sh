@@ -43,6 +43,7 @@
 #   3 = agents still busy, will retry on next cron invocation
 #   4 = drain timed out, gave up (agents restored, needs investigation)
 #   5 = rollback complete but server not healthy; agents left drained for safety
+#   6 = --restore refused; an active upgrade is running (use --force-restore to override)
 #
 # Environment variables:
 #   PAPERCLIP_REPO_DIR       Paperclip repo directory (default: script's grandparent)
@@ -60,7 +61,8 @@
 # Usage:
 #   ./upgrade.sh --start       # start fresh upgrade
 #   ./upgrade.sh               # resume/monitor only
-#   ./upgrade.sh --restore     # force-restore agents from failed run
+#   ./upgrade.sh --restore     # restore agents from failed run (refused if upgrade is active)
+#   ./upgrade.sh --force-restore  # restore agents, bypassing active-upgrade lock check
 #   ./upgrade.sh --status      # show current state
 #   ./upgrade.sh --force-drain # treat unverifiable drain state as drained (use when API is known-unreachable)
 
@@ -386,8 +388,26 @@ rollback() {
 # Handle special flags
 # ---------------------------------------------------------------------------
 
+FORCE_RESTORE=0
+[ "${1:-}" = "--force-restore" ] && FORCE_RESTORE=1
+
 case "${1:-}" in
-  --restore)
+  --restore|--force-restore)
+    if [ -f "$LOCK_FILE" ]; then
+      _lock_pid=$(head -1 "$LOCK_FILE" 2>/dev/null || echo "")
+      _lock_starttime=$(sed -n '2p' "$LOCK_FILE" 2>/dev/null || echo "")
+      if [ -n "$_lock_pid" ] && kill -0 "$_lock_pid" 2>/dev/null; then
+        _current_starttime=$(pid_start_time "$_lock_pid")
+        if [ -n "$_lock_starttime" ] && [ -n "$_current_starttime" ] && [ "$_lock_starttime" = "$_current_starttime" ]; then
+          if [ "$FORCE_RESTORE" = "1" ]; then
+            log "WARN: --force-restore bypassing active upgrade lock held by PID $_lock_pid"
+          else
+            log "ERROR: --restore refused — active upgrade is running (PID $_lock_pid). Kill it first or use --force-restore to override."
+            exit 6
+          fi
+        fi
+      fi
+    fi
     log "Manual restore requested"
     COMPANY_ID=$(resolve_company_id)
     if [ -f "$HEARTBEAT_STATE_FILE" ]; then
