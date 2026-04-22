@@ -46,10 +46,17 @@ export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
 const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
 
-function assertTransition(from: string, to: string) {
+const TERMINAL_STATUSES = new Set(["done", "cancelled"]);
+
+function assertTransition(from: string, to: string, allowTerminalReopen = false) {
   if (from === to) return;
   if (!ALL_ISSUE_STATUSES.includes(to)) {
     throw conflict(`Unknown issue status: ${to}`);
+  }
+  if (TERMINAL_STATUSES.has(from) && !TERMINAL_STATUSES.has(to) && !allowTerminalReopen) {
+    throw unprocessable(
+      `Cannot reopen a terminal issue (status="${from}") without explicit allowTerminalReopen`,
+    );
   }
 }
 
@@ -1922,6 +1929,7 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorUserId?: string | null;
+        allowTerminalReopen?: boolean;
       },
       dbOrTx: any = db,
     ) => {
@@ -1937,6 +1945,7 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorUserId,
+        allowTerminalReopen,
         ...issueData
       } = data;
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
@@ -1947,7 +1956,7 @@ export function issueService(db: Db) {
       }
 
       if (issueData.status) {
-        assertTransition(existing.status, issueData.status);
+        assertTransition(existing.status, issueData.status, allowTerminalReopen);
       }
 
       const patch: Partial<typeof issues.$inferInsert> = {

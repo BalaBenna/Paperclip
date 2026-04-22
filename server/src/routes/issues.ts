@@ -1842,6 +1842,13 @@ export function issueRoutes(
       updateFields.status === undefined
     ) {
       updateFields.status = "todo";
+      if (isClosed) {
+        updateFields.allowTerminalReopen = true;
+      }
+    }
+    // Direct status PATCH on a terminal issue is an intentional reopen.
+    if (isClosed && typeof updateFields.status === "string" && !isClosedIssueStatus(updateFields.status)) {
+      updateFields.allowTerminalReopen = true;
     }
     if (req.body.executionPolicy !== undefined) {
       updateFields.executionPolicy = normalizeIssueExecutionPolicy(req.body.executionPolicy);
@@ -3073,7 +3080,10 @@ export function issueRoutes(
     const commentReferenceSummaryBefore = await issueReferencesSvc.listIssueReferenceSummary(issue.id);
 
     if (effectiveMoveToTodoRequested && (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers))) {
-      const reopenedIssue = await svc.update(id, { status: "todo" });
+      const reopenedIssue = await svc.update(id, {
+        status: "todo",
+        ...(isClosed ? { allowTerminalReopen: true } : {}),
+      });
       if (!reopenedIssue) {
         res.status(404).json({ error: "Issue not found" });
         return;
