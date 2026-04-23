@@ -26,4 +26,32 @@ if [ "$changed" = "1" ]; then
     chown -R node:node /paperclip
 fi
 
+# Create required instance directories
+mkdir -p /paperclip/instances/default/data/backups
+mkdir -p /paperclip/instances/default/data/storage
+mkdir -p /paperclip/instances/default/logs
+mkdir -p /paperclip/instances/default/secrets
+mkdir -p /paperclip/instances/default/workspaces
+mkdir -p /paperclip/instances/default/projects
+
+# Ensure node user owns all directories and files with proper permissions
+chown -R node:node /paperclip/instances 2>/dev/null || true
+chmod -R u+rwX,g+rX,o-rwx /paperclip/instances 2>/dev/null || true
+
+# Fix permissions for gemini credentials directory if it exists
+if [ -d /paperclip/.gemini ]; then
+    find /paperclip/.gemini -exec chown node:node {} + 2>/dev/null || true
+    find /paperclip/.gemini -exec chmod u+rwX {} + 2>/dev/null || true
+fi
+
+# Background loop: re-apply .gemini ownership every 5 s so that credentials
+# written by root (e.g. `gemini auth login` via `docker exec`) are readable
+# by the node user without requiring a manual chown or container restart.
+(while true; do
+    sleep 5
+    if [ -d /paperclip/.gemini ]; then
+        find /paperclip/.gemini ! -user node -exec chown node:node {} + 2>/dev/null || true
+    fi
+done) &
+
 exec gosu node "$@"
