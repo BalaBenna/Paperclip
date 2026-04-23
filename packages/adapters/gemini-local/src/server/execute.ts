@@ -28,6 +28,7 @@ import {
   buildPaperclipEnv,
   buildInvocationEnvForLogs,
   ensureAbsoluteDirectory,
+  ensureCommandResolvable,
   ensurePaperclipSkillSymlink,
   joinPromptSections,
   ensurePathInEnv,
@@ -49,7 +50,7 @@ import {
   isGeminiUnknownSessionError,
   parseGeminiJsonl,
 } from "./parse.js";
-import { firstNonEmptyLine } from "./utils.js";
+import { firstNonEmptyLine, checkGeminiCliCapabilities } from "./utils.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -62,6 +63,20 @@ function resolveGeminiBillingType(env: Record<string, string>): "api" | "subscri
   return hasNonEmptyEnvValue(env, "GEMINI_API_KEY") || hasNonEmptyEnvValue(env, "GOOGLE_API_KEY")
     ? "api"
     : "subscription";
+}
+
+const GEMINI_SANDBOX_RUNTIME_CANDIDATES = ["docker", "podman", "sandbox-exec"] as const;
+
+export async function hasAnySandboxRuntime(cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  for (const candidate of GEMINI_SANDBOX_RUNTIME_CANDIDATES) {
+    try {
+      await ensureCommandResolvable(candidate, cwd, env);
+      return true;
+    } catch {
+      // try the next candidate
+    }
+  }
+  return false;
 }
 
 function renderPaperclipEnvNote(env: Record<string, string>): string {
@@ -427,14 +442,34 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     heartbeatPromptChars: renderedPrompt.length,
   };
 
+  const caps = await checkGeminiCliCapabilities(command, cwd, runtimeEnv);
+  const supportsSandbox = caps.supportsSandbox;
+  let sandboxEffective = sandbox;
+  if (sandbox) {
+    const runtimeAvailable = await hasAnySandboxRuntime(cwd, runtimeEnv);
+    if (!runtimeAvailable) {
+      sandboxEffective = false;
+      await onLog(
+        "stdout",
+        `[paperclip] Ignoring sandbox=true because no sandbox runtime (${GEMINI_SANDBOX_RUNTIME_CANDIDATES.join(", ")}) is available on PATH.\n`,
+      );
+    } else if (!supportsSandbox) {
+      sandboxEffective = false;
+      await onLog(
+        "stdout",
+        `[paperclip] Ignoring sandbox=true because the local Gemini CLI version does not support the --sandbox flag.\n`,
+      );
+    }
+  }
+
   const buildArgs = (resumeSessionId: string | null) => {
     const args = ["--output-format", "stream-json"];
     if (resumeSessionId) args.push("--resume", resumeSessionId);
     if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
     args.push("--approval-mode", "yolo");
-    if (sandbox) {
+    if (sandboxEffective) {
       args.push("--sandbox");
-    } else {
+    } else if (supportsSandbox) {
       args.push("--sandbox=none");
     }
     if (extraArgs.length > 0) args.push(...extraArgs);

@@ -1,13 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { testEnvironment } from "@paperclipai/adapter-gemini-local/server";
+import { clearCapabilitiesCache, testEnvironment } from "@paperclipai/adapter-gemini-local/server";
 
 async function writeFakeGeminiCommand(binDir: string, argsCapturePath: string): Promise<string> {
   const commandPath = path.join(binDir, "gemini");
   const script = `#!/usr/bin/env node
 const fs = require("node:fs");
+
+if (process.argv.includes("--help")) {
+  console.log("--sandbox --sandbox=none");
+  process.exit(0);
+}
+
 const outPath = process.env.PAPERCLIP_TEST_ARGS_PATH;
 if (outPath) {
   fs.writeFileSync(outPath, JSON.stringify(process.argv.slice(2)), "utf8");
@@ -42,6 +48,10 @@ process.exit(1);
 }
 
 describe("gemini_local environment diagnostics", () => {
+  beforeEach(() => {
+    clearCapabilitiesCache();
+  });
+
   it("creates a missing working directory when cwd is absolute", async () => {
     const cwd = path.join(
       os.tmpdir(),
@@ -77,6 +87,7 @@ describe("gemini_local environment diagnostics", () => {
     const argsCapturePath = path.join(root, "args.json");
     await fs.mkdir(binDir, { recursive: true });
     await writeFakeGeminiCommand(binDir, argsCapturePath);
+    await fs.copyFile(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
 
     const result = await testEnvironment({
       companyId: "company-1",
@@ -89,7 +100,7 @@ describe("gemini_local environment diagnostics", () => {
         env: {
           GEMINI_API_KEY: "test-key",
           PAPERCLIP_TEST_ARGS_PATH: argsCapturePath,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          PATH: binDir,
         },
       },
     });
@@ -113,6 +124,7 @@ describe("gemini_local environment diagnostics", () => {
     const cwd = path.join(root, "workspace");
     await fs.mkdir(binDir, { recursive: true });
     await writeQuotaGeminiCommand(binDir);
+    await fs.copyFile(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
 
     const result = await testEnvironment({
       companyId: "company-1",
@@ -122,13 +134,46 @@ describe("gemini_local environment diagnostics", () => {
         cwd,
         env: {
           GEMINI_API_KEY: "test-key",
-          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          PATH: binDir,
         },
       },
     });
 
     expect(result.status).toBe("warn");
     expect(result.checks.some((check) => check.code === "gemini_hello_probe_quota_exhausted")).toBe(true);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("drops --sandbox from the probe when sandbox=true but no runtime is available", async () => {
+    const root = path.join(
+      os.tmpdir(),
+      `paperclip-gemini-local-sandbox-off-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    );
+    const binDir = path.join(root, "bin");
+    const cwd = path.join(root, "workspace");
+    const argsCapturePath = path.join(root, "args.json");
+    await fs.mkdir(binDir, { recursive: true });
+    await writeFakeGeminiCommand(binDir, argsCapturePath);
+    await fs.copyFile(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
+
+    const result = await testEnvironment({
+      companyId: "company-1",
+      adapterType: "gemini_local",
+      config: {
+        command: "gemini",
+        cwd,
+        sandbox: true,
+        env: {
+          GEMINI_API_KEY: "test-key",
+          PAPERCLIP_TEST_ARGS_PATH: argsCapturePath,
+          PATH: binDir,
+        },
+      },
+    });
+
+    const args = JSON.parse(await fs.readFile(argsCapturePath, "utf8")) as string[];
+    expect(args).not.toContain("--sandbox");
+    expect(result.checks.some((check) => check.code === "gemini_sandbox_runtime_unavailable")).toBe(true);
     await fs.rm(root, { recursive: true, force: true });
   });
 });

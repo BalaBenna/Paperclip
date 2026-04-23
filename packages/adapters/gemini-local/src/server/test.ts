@@ -16,8 +16,9 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_GEMINI_LOCAL_MODEL } from "../index.js";
+import { hasAnySandboxRuntime } from "./execute.js";
 import { detectGeminiAuthRequired, detectGeminiQuotaExhausted, parseGeminiJsonl } from "./parse.js";
-import { firstNonEmptyLine } from "./utils.js";
+import { firstNonEmptyLine, checkGeminiCliCapabilities } from "./utils.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -145,11 +146,35 @@ export async function testEnvironment(
       const args = ["--output-format", "stream-json", "--prompt", "Respond with hello."];
       if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
       if (approvalMode !== "default") args.push("--approval-mode", approvalMode);
+
+      const caps = await checkGeminiCliCapabilities(command, cwd, runtimeEnv);
+      const supportsSandbox = caps.supportsSandbox;
+      let sandboxEffective = sandbox;
       if (sandbox) {
+        if (!(await hasAnySandboxRuntime(cwd, runtimeEnv))) {
+          sandboxEffective = false;
+          checks.push({
+            code: "gemini_sandbox_runtime_unavailable",
+            level: "info",
+            message: "Sandbox was requested but no sandbox runtime (docker/podman) is available; running probe without --sandbox.",
+            hint: "Install docker or podman on the host, or disable sandbox in adapter config.",
+          });
+        } else if (!supportsSandbox) {
+          sandboxEffective = false;
+          checks.push({
+            code: "gemini_sandbox_flag_unsupported",
+            level: "info",
+            message: "Sandbox was requested, but your local Gemini CLI version does not support the --sandbox flag.",
+            hint: "Update your Gemini CLI or disable sandbox in adapter config.",
+          });
+        }
+      }
+      if (sandboxEffective) {
         args.push("--sandbox");
-      } else {
+      } else if (supportsSandbox) {
         args.push("--sandbox=none");
       }
+
       if (extraArgs.length > 0) args.push(...extraArgs);
 
       const probe = await runChildProcess(
@@ -158,7 +183,7 @@ export async function testEnvironment(
         args,
         {
           cwd,
-          env,
+          env: runtimeEnv as Record<string, string>,
           timeoutSec: helloProbeTimeoutSec,
           graceSec: 5,
           onLog: async () => { },
@@ -216,7 +241,7 @@ export async function testEnvironment(
           level: "warn",
           message: "Gemini CLI is installed, but authentication is not ready.",
           ...(detail ? { detail } : {}),
-          hint: "Run `gemini auth` or configure GEMINI_API_KEY / GOOGLE_API_KEY in adapter env/shell, then retry the probe.",
+          hint: "Run `gemini auth login` to authenticate, then retry the probe. In Docker, enter the container as the node user to avoid permission issues: docker exec -u node -it <container-name> sh",
         });
       } else {
         checks.push({
