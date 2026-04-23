@@ -592,6 +592,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       } as Record<string, unknown>)
       : null;
     const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
+    const parsedSuccess =
+      asString(parsed.subtype, "") === "success" &&
+      asBoolean(parsed.is_error, false) !== true;
 
     return {
       exitCode: proc.exitCode,
@@ -600,6 +603,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       errorMessage:
         (proc.exitCode ?? 0) === 0
           ? null
+          : parsedSuccess
+            ? null
           : describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`,
       errorCode: loginMeta.requiresLogin ? "claude_auth_required" : null,
       errorMeta,
