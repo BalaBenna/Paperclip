@@ -78,6 +78,7 @@ import {
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "../services/issue-execution-policy.js";
+import { getAdapterQuarantineBadgeState } from "../adapters/circuit-breaker.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
 const updateIssueRouteSchema = updateIssueSchema.extend({
@@ -411,6 +412,16 @@ export function issueRoutes(
       ...attachment,
       contentPath: `/api/attachments/${attachment.id}/content`,
     };
+  }
+
+  async function resolveIssueQuarantineResumeAt(issue: Awaited<ReturnType<typeof svc.getById>>) {
+    if (!issue?.quarantineHold || !issue.assigneeAgentId) return null;
+    const assignee = await agentsSvc.getById(issue.assigneeAgentId);
+    if (!assignee) return null;
+    return getAdapterQuarantineBadgeState({
+      adapterType: assignee.adapterType,
+      adapterConfig: assignee.adapterConfig,
+    })?.resumeAt ?? null;
   }
 
   function parseBooleanQuery(value: unknown) {
@@ -1012,13 +1023,14 @@ export function issueRoutes(
       return;
     }
     assertCompanyAccess(req, issue.companyId);
-    const [{ project, goal }, ancestors, mentionedProjectIds, documentPayload, relations, referenceSummary] = await Promise.all([
+    const [{ project, goal }, ancestors, mentionedProjectIds, documentPayload, relations, referenceSummary, quarantineResumeAt] = await Promise.all([
       resolveIssueProjectAndGoal(issue),
       svc.getAncestors(issue.id),
       svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false }),
       documentsSvc.getIssueDocumentPayload(issue),
       svc.getRelationSummaries(issue.id),
       issueReferencesSvc.listIssueReferenceSummary(issue.id),
+      resolveIssueQuarantineResumeAt(issue),
     ]);
     const mentionedProjects = mentionedProjectIds.length > 0
       ? await projectsSvc.listByIds(issue.companyId, mentionedProjectIds)
@@ -1035,6 +1047,7 @@ export function issueRoutes(
       blocks: relations.blocks,
       relatedWork: referenceSummary,
       referencedIssueIdentifiers: referenceSummary.outbound.map((item) => item.issue.identifier ?? item.issue.id),
+      quarantineResumeAt,
       ...documentPayload,
       project: project ?? null,
       goal: goal ?? null,
