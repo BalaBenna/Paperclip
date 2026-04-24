@@ -48,6 +48,8 @@ describe("buildCodexLocalConfig", () => {
       model: "gpt-5.4",
       search: true,
       fastMode: true,
+      timeoutSec: 15 * 60,
+      graceSec: 15,
       dangerouslyBypassApprovalsAndSandbox: true,
     });
   });
