@@ -27,12 +27,12 @@ if [ "$changed" = "1" ]; then
 fi
 
 # Create required instance directories
-mkdir -p /paperclip/instances/default/data/backups
-mkdir -p /paperclip/instances/default/data/storage
-mkdir -p /paperclip/instances/default/logs
-mkdir -p /paperclip/instances/default/secrets
-mkdir -p /paperclip/instances/default/workspaces
-mkdir -p /paperclip/instances/default/projects
+mkdir -p /paperclip/instances/default/data/backups 2>/dev/null || true
+mkdir -p /paperclip/instances/default/data/storage 2>/dev/null || true
+mkdir -p /paperclip/instances/default/logs 2>/dev/null || true
+mkdir -p /paperclip/instances/default/secrets 2>/dev/null || true
+mkdir -p /paperclip/instances/default/workspaces 2>/dev/null || true
+mkdir -p /paperclip/instances/default/projects 2>/dev/null || true
 
 # Ensure node user owns all directories and files with proper permissions
 chown -R node:node /paperclip/instances 2>/dev/null || true
