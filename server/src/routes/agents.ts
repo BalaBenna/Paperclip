@@ -2558,7 +2558,7 @@ export function agentRoutes(db: Db) {
     if (existing) {
       assertCompanyAccess(req, existing.companyId);
     }
-    const run = await heartbeat.cancelRun(runId);
+    const run = await heartbeat.cancelRun(runId, { userInitiated: true });
 
     if (run) {
       await logActivity(db, {
