@@ -151,7 +151,7 @@ describe("gemini remote execution", () => {
       expect.stringContaining(".gemini/skills"),
       expect.anything(),
     );
-    const execCallIndex = runChildProcess.mock.calls.findIndex(
+    const execCallIndex = (runChildProcess.mock.calls as unknown as unknown[][]).findIndex(
       (c) => Array.isArray(c[2]) && (c[2] as string[]).includes("--output-format"),
     );
     const call = runChildProcess.mock.calls[execCallIndex] as unknown as
@@ -217,7 +217,7 @@ describe("gemini remote execution", () => {
       onLog: async () => {},
     });
 
-    const execCallIndex = runChildProcess.mock.calls.findIndex(
+    const execCallIndex = (runChildProcess.mock.calls as unknown as unknown[][]).findIndex(
       (c) => Array.isArray(c[2]) && (c[2] as string[]).includes("--output-format"),
     );
     const call = runChildProcess.mock.calls[execCallIndex] as unknown as [string, string, string[]] | undefined;
