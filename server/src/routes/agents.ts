@@ -89,7 +89,7 @@ function readRunLogLimitBytes(value: unknown) {
   return Math.max(1, Math.min(RUN_LOG_MAX_LIMIT_BYTES, Math.trunc(parsed)));
 }
 
-export function agentRoutes(db: Db) {
+export function agentRoutes(db: Db, schedulerHeartbeat?: ReturnType<typeof heartbeatService>) {
   // Legacy hardcoded maps — used as fallback when adapter module does not
   // declare capability flags explicitly.
   const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
@@ -133,7 +133,7 @@ export function agentRoutes(db: Db) {
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
-  const heartbeat = heartbeatService(db);
+  const heartbeat = schedulerHeartbeat ?? heartbeatService(db);
   const issueApprovalsSvc = issueApprovalService(db);
   const secretsSvc = secretService(db);
   const instructions = agentInstructionsService();
@@ -2376,6 +2376,43 @@ export function agentRoutes(db: Db) {
     });
 
     res.status(202).json(run);
+  });
+
+  router.post("/agents/:id/unpause-auto", async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const agent = await svc.getById(id);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+
+    const rc = (agent.runtimeConfig as Record<string, unknown> | null) ?? {};
+    const { autoPause: _removed, ...rest } = rc as Record<string, unknown>;
+    const [updated] = await db
+      .update(agentsTable)
+      .set({ runtimeConfig: rest, updatedAt: new Date() })
+      .where(eq(agentsTable.id, id))
+      .returning();
+
+    // Clear stale runaway timestamps so the first post-unpause enqueue doesn't
+    // immediately re-trip the detector due to pre-pause activity.
+    heartbeat.clearAgentEnqueueTimestamps(id);
+
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: agent.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      action: "agent.auto_pause_cleared",
+      entityType: "agent",
+      entityId: id,
+      details: { agentName: agent.name },
+    });
+
+    res.json(updated ?? agent);
   });
 
   router.post("/agents/:id/heartbeat/invoke", async (req, res) => {
