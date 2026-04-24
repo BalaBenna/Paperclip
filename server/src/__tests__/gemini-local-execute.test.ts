@@ -8,6 +8,11 @@ async function writeFakeGeminiCommand(commandPath: string): Promise<void> {
   const script = `#!/usr/bin/env node
 const fs = require("node:fs");
 
+if (process.argv.includes("--help")) {
+  console.log("--sandbox --sandbox=none");
+  process.exit(0);
+}
+
 const capturePath = process.env.PAPERCLIP_TEST_CAPTURE_PATH;
 const payload = {
   argv: process.argv.slice(2),
@@ -256,6 +261,103 @@ describe("gemini execute", () => {
       expect(promptArg).toContain("Do not switch to another issue until you have handled this wake.");
       expect(promptArg).toContain("Second comment");
       expect(promptArg).not.toContain("Follow the paperclip heartbeat.");
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("drops --sandbox when sandbox=true but no host sandbox runtime is available", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-sandbox-off-"));
+    const workspace = path.join(root, "workspace");
+    const binDir = path.join(root, "bin");
+    const commandPath = path.join(binDir, "gemini");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(binDir, { recursive: true });
+    await writeFakeGeminiCommand(commandPath);
+    await fs.copyFile(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+
+    const logLines: string[] = [];
+    try {
+      await execute({
+        runId: "run-sandbox-off",
+        agent: { id: "a1", companyId: "c1", name: "G", adapterType: "gemini_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          sandbox: true,
+          env: {
+            PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+            PATH: binDir,
+          },
+        },
+        context: {},
+        authToken: "t",
+        onLog: async (_stream, line) => {
+          logLines.push(line);
+        },
+      });
+
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.argv).not.toContain("--sandbox");
+      expect(logLines.some((line) => line.includes("Ignoring sandbox=true"))).toBe(true);
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes --sandbox when sandbox=true and docker is resolvable on PATH", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-sandbox-on-"));
+    const workspace = path.join(root, "workspace");
+    const binDir = path.join(root, "bin");
+    const commandPath = path.join(binDir, "gemini");
+    const dockerPath = path.join(binDir, "docker");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(binDir, { recursive: true });
+    await writeFakeGeminiCommand(commandPath);
+    await fs.copyFile(process.execPath, path.join(binDir, process.platform === "win32" ? "node.exe" : "node"));
+    await fs.writeFile(dockerPath, "#!/bin/sh\nexit 0\n", "utf8");
+    await fs.chmod(dockerPath, 0o755);
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+
+    try {
+      await execute({
+        runId: "run-sandbox-on",
+        agent: { id: "a1", companyId: "c1", name: "G", adapterType: "gemini_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          sandbox: true,
+          env: {
+            PAPERCLIP_TEST_CAPTURE_PATH: capturePath,
+            PATH: binDir,
+          },
+        },
+        context: {},
+        authToken: "t",
+        onLog: async () => {},
+      });
+
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
+      expect(capture.argv).toContain("--sandbox");
     } finally {
       if (previousHome === undefined) {
         delete process.env.HOME;

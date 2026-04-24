@@ -30,7 +30,7 @@ Core fields:
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file prepended to the run prompt
 - promptTemplate (string, optional): run prompt template
 - model (string, optional): Gemini model id. Defaults to auto.
-- sandbox (boolean, optional): run in sandbox mode (default: false, passes --sandbox=none)
+- sandbox (boolean, optional): run Gemini under its built-in sandbox (--sandbox). Default: false. When true, the adapter probes PATH for docker/podman/sandbox-exec at runtime; if none are available (e.g. inside a Docker container) the flag is dropped with a log line instead of crashing with "GEMINI_SANDBOX is true"
 - command (string, optional): defaults to "gemini"
 - extraArgs (string[], optional): additional CLI args
 - env (object, optional): KEY=VALUE environment variables
